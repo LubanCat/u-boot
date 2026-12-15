@@ -18,13 +18,14 @@
 
 #include <common.h>
 #include <amp.h>
+#include <console.h>
 #include <div64.h>
 #include <malloc.h>
 #include <asm/arch/rockchip_smccc.h>
 #include "stressapptest.h"
 #include "../ddr_tool_common.h"
 
-#define __version__ "v1.3.0 20230713"
+#define __version__ "v1.7.0 20251215"
 
 #if defined(CONFIG_ARM64)
 /* Float operation in TOOLCHAIN_ARM32 will cause the compile error */
@@ -35,6 +36,7 @@
 #define PATTERN_LIST_SIZE	(PAT_NUM * 2 * 4)
 
 #define CPU_NUM_MAX		16
+#define STRESSAPPTEST_INTENSITY_MAX	16
 
 static u32 walking_1_data[] = {
 	0x00000001, 0x00000002, 0x00000004, 0x00000008,
@@ -693,16 +695,6 @@ static u32 page_rand_pick(struct page *page_list, bool valid,
 	return pick;
 }
 
-static void log_random_page_error(const char *op, u32 page_idx, void *page_addr,
-				 u32 block_idx, u32 err)
-{
-	printf("DDR_RAND_ERR op=%s page_idx=%u page_addr=0x%lx block_idx=%u err=%u\n",
-	       op, page_idx, (ulong)page_addr, block_idx, err);
-}
-
-static u32 block_mis_search(void *dst_addr, struct pattern *src_pattern, char *item,
-			    struct stressapptest_params *sat, u8 cpu_id);
-
 static u32 block_mis_search(void *dst_addr, struct pattern *src_pattern, char *item,
 			    struct stressapptest_params *sat, u8 cpu_id)
 {
@@ -840,7 +832,7 @@ static void page_inv_up(void *src_addr, struct stressapptest_params *sat)
 				data = dst_mem[k];
 				dst_mem[k] = ~data;
 			}
-			flush_dcache_range((ulong)&dst_mem[j], (ulong)&dst_mem[j + 32]);
+			flush_dcache_range((ulong)&dst_mem[j], (ulong)&dst_mem[j + 1]);
  		}
 		dst_addr += sat->block_size_byte;
 	}
@@ -852,7 +844,7 @@ static void page_inv_down(void *src_addr, struct stressapptest_params *sat)
 	uint data;
 	uint *dst_mem;
 
-	dst_addr += sat->block_size_byte * (sat->block_num - 32);
+	dst_addr += sat->block_size_byte * (sat->block_num - 1);
 
 	for (int i = sat->block_num - 1; i >= 0; i--) {
 		dst_mem = (uint *)dst_addr;
@@ -861,7 +853,7 @@ static void page_inv_down(void *src_addr, struct stressapptest_params *sat)
 				data = dst_mem[k];
 				dst_mem[k] = ~data;
 			}
-			flush_dcache_range((ulong)&dst_mem[j], (ulong)&dst_mem[j + 32]);
+			flush_dcache_range((ulong)&dst_mem[j], (ulong)&dst_mem[j + 1]);
  		}
 		dst_addr -= sat->block_size_byte;
 	}
@@ -872,24 +864,31 @@ static u32 page_inv(struct stressapptest_params *sat, u8 cpu_id)
 	u32 src;
 	void *dst_block_addr;
 	u32 err = 0;
+	u32 n;
 
-	src = page_rand_pick(page_list, 1, sat, cpu_id);	/* pick a valid page */
-	dst_block_addr = page_list[src].base_addr;
+	src = page_rand_pick(page_list, 1, sat, cpu_id);    /* pick a valid page */
 
-	for (int i = 0; i < 4 * sat->intensity; i++) {
-		if (rand() % 2 == 0)
-			page_inv_up(page_list[src].base_addr, sat);
-		else
-			page_inv_down(page_list[src].base_addr, sat);
-	}
+	/*
+	 * intensity: invert + check the very same page several times before
+	 * another random page is picked.
+	 */
+	for (n = 0; n < sat->intensity; n++) {
+		if (n > 0 && run_time_us() >= test_time_us)
+			break;
 
-	for (int i = 0; i < sat->block_num; i++) {
-		err = block_inv_check(dst_block_addr, page_list[src].pattern, sat, cpu_id);
-		if (err > 0) {
-			log_random_page_error("inv", src, page_list[src].base_addr, i, err);
-			return err;
+		for (int i = 0; i < 4; i++) {
+			if (rand() % 2 == 0)
+				page_inv_up(page_list[src].base_addr, sat);
+			else
+				page_inv_down(page_list[src].base_addr, sat);
 		}
-		dst_block_addr += sat->block_size_byte;
+
+		dst_block_addr = page_list[src].base_addr;
+		for (int i = 0; i < sat->block_num; i++) {
+			err += block_inv_check(dst_block_addr, page_list[src].pattern,
+					   sat, cpu_id);
+			dst_block_addr += sat->block_size_byte;
+		}
 	}
 
 	return err;
@@ -970,7 +969,7 @@ static u32 block_copy(void *dst_addr, void *src_addr,
 		/* Reference the result so that it can't be discarded by the compiler. */
 		printf("This will probably never happen.\n");
 #endif
-	flush_dcache_range((ulong)dst_addr, (ulong)dst_addr + sat->block_size_byte);
+
 	return block_copy_check(dst_addr, &adler_sum, src_pattern, sat, cpu_id);
 }
 
@@ -981,25 +980,26 @@ static u32 page_copy(struct stressapptest_params *sat, u8 cpu_id)
 	void *dst_block_addr;
 	void *src_block_addr;
 	u32 err = 0;
+	u32 n;
 
-	dst = page_rand_pick(page_list, 0, sat, cpu_id);	/* pick a empty page */
-	dst_block_addr = page_list[dst].base_addr;
-	src = page_rand_pick(page_list, 1, sat, cpu_id);	/* pick a valid page */
-	src_block_addr = page_list[src].base_addr;
+	dst = page_rand_pick(page_list, 0, sat, cpu_id);    /* pick a empty page */
+	src = page_rand_pick(page_list, 1, sat, cpu_id);    /* pick a valid page */
 
-	for (int repeat = 0; repeat < sat->intensity; repeat++) {
+	/*
+	 * intensity: copy the very same page several times before another
+	 * random page is picked, so the same DDR address gets more stress.
+	 * At least one copy is always done.
+	 */
+	for (n = 0; n < sat->intensity; n++) {
+		if (n > 0 && run_time_us() >= test_time_us)
+			break;
+
 		dst_block_addr = page_list[dst].base_addr;
 		src_block_addr = page_list[src].base_addr;
+
 		for (int i = 0; i < sat->block_num; i++) {
-			err = block_copy(dst_block_addr, src_block_addr,
-				  page_list[src].pattern, sat, cpu_id);
-			if (err > 0) {
-				log_random_page_error("copy", src, page_list[src].base_addr,
-						     i, err);
-				printf("DDR_RAND_ERR dst_page=%u dst_addr=0x%lx\n",
-					       dst, (ulong)page_list[dst].base_addr);
-				return err;
-			}
+			err += block_copy(dst_block_addr, src_block_addr,
+					  page_list[src].pattern, sat, cpu_id);
 			dst_block_addr += sat->block_size_byte;
 			src_block_addr += sat->block_size_byte;
 		}
@@ -1124,7 +1124,6 @@ static int doing_stressapptest(void)
 	printf("sat_safe_end = 0x%lx\n", sat_safe_end);
 
 #if (CPU_NUM_MAX > 1)
-	test_count = 0;
 	if (test_count == 0) {
 		__gd = (ulong)gd;
 		asm volatile("mov %0, sp" : "=r" (__sp));
@@ -1205,7 +1204,8 @@ static int doing_stressapptest(void)
 	pre_10s = (u32)(run_time_us() / 1000000 / 10);
 	lock_byte_mutex(&print_mutex);
 	print_time_stamp();
-	printf("Start StressAppTest in U-Boot:\n");
+	printf("Start StressAppTest in U-Boot: %lu s, intensity %u.\n",
+	       (ulong)(test_time_us / 1000000), sat.intensity);
 	unlock_byte_mutex(&print_mutex);
 
 	while (run_time_us() < test_time_us) {
@@ -1279,16 +1279,33 @@ out:
 		mdelay(100);
 	}
 #endif
+	env_set_ulong("stressapptest_copy_err", all_copy_err);
+	env_set_ulong("stressapptest_inv_err", all_inv_err);
 	free(page_info);
 
 	return ret;
+}
+
+static int sat_env_ulong(const char *name, ulong *val)
+{
+	const char *s = env_get(name);
+
+	if (!s || !*s)
+		return -1;
+
+	if (strict_strtoul(s, 0, val) < 0)
+		return -1;
+
+	return 0;
 }
 
 static int do_stressapptest(cmd_tbl_t *cmdtp, int flag, int argc, char *const argv[])
 {
 	ulong test_time_sec = 20;
 	ulong page_size_kb = 1024;
-	ulong intensity = 4;
+	ulong intensity = 1;
+	ulong boot_mode = 0;
+	int ret;
 
 	sat.total_test_size_mb = 0;
 	sat.block_size_byte = 4096;
@@ -1296,41 +1313,80 @@ static int do_stressapptest(cmd_tbl_t *cmdtp, int flag, int argc, char *const ar
 
 	printf("StressAppTest in U-Boot, " __version__ "\n");
 
-	if (argc > 1) {
+	/*
+	 * Priority: command line argument > environment variable imported from
+	 * uEnv.txt > built-in default. An empty argument ("") counts as "not
+	 * given", so an unset uEnv variable never aborts the boot script.
+	 * stressapptest_enable itself is checked by boot.cmd.
+	 */
+	if (argc > 1 && argv[1][0]) {
 		if (strict_strtoul(argv[1], 0, &test_time_sec) < 0)
 			return CMD_RET_USAGE;
-		if (test_time_sec < 1)
-			test_time_sec = 20;
+	} else {
+		sat_env_ulong("stressapptest_time", &test_time_sec);
 	}
-	if (argc > 2) {
-		if (strict_strtoul(argv[2], 0, &sat.total_test_size_mb) < 0)
+	if (test_time_sec < 1)
+		test_time_sec = 20;
+
+	/*
+	 * arg2 / stressapptest_intensity: stress strength, how many times a
+	 * picked page is read/written before the next random page is picked.
+	 */
+	if (argc > 2 && argv[2][0]) {
+		if (strict_strtoul(argv[2], 0, &intensity) < 0)
 			return CMD_RET_USAGE;
-		if (sat.total_test_size_mb < 1)
-			sat.total_test_size_mb = 0;
+	} else if (sat_env_ulong("stressapptest_intensity", &intensity) < 0) {
+		sat_env_ulong("intensity", &intensity);
 	}
-	if (argc > 3) {
-		if (strict_strtoul(argv[3], 0, &sat.total_start_addr) < 0)
+	if (intensity < 1)
+		intensity = 1;
+	if (intensity > STRESSAPPTEST_INTENSITY_MAX)
+		intensity = STRESSAPPTEST_INTENSITY_MAX;
+
+	if (argc > 3 && argv[3][0]) {
+		if (strict_strtoul(argv[3], 0, &sat.total_test_size_mb) < 0)
 			return CMD_RET_USAGE;
-		if (sat.total_start_addr < 0x1)
-			sat.total_start_addr = 0x0;
+	} else {
+		sat_env_ulong("stressapptest_size", &sat.total_test_size_mb);
 	}
-	if (argc > 4) {
-		if (strict_strtoul(argv[4], 0, &page_size_kb) < 0)
+	if (sat.total_test_size_mb < 1)
+		sat.total_test_size_mb = 0;
+
+	if (argc > 4 && argv[4][0]) {
+		if (strict_strtoul(argv[4], 0, &sat.total_start_addr) < 0)
 			return CMD_RET_USAGE;
-		if (page_size_kb < 1)
-			page_size_kb = 1024;
-	}	
-	if (argc > 5) {
-		if (strict_strtoul(argv[5], 0, &intensity) < 0)
-			return CMD_RET_USAGE;
-		if (intensity < 1)
-			intensity = 1;
-		if (intensity > 16)
-			intensity = 16;
+	} else {
+		sat_env_ulong("stressapptest_addr", &sat.total_start_addr);
 	}
 
+	if (argc > 5 && argv[5][0]) {
+		if (strict_strtoul(argv[5], 0, &page_size_kb) < 0)
+			return CMD_RET_USAGE;
+	} else {
+		sat_env_ulong("stressapptest_pagesize", &page_size_kb);
+	}
+	if (page_size_kb < 1)
+		page_size_kb = 1024;
+
+	sat.intensity = (u32)intensity;
 	sat.page_size_byte = page_size_kb << 10;
-	sat.intensity = intensity;
+
+	printf("Config: %lu s, %lu MB, start 0x%lx, page %lu kB, intensity %lu.\n",
+		   test_time_sec, sat.total_test_size_mb, sat.total_start_addr,
+		   page_size_kb, intensity);
+
+	/*
+	 * Some RK3588 boot paths leave gd->arch.timer_rate_hz unset even though
+	 * the architectural counter is running. Fall back to CNTFRQ_EL0 so the
+	 * stress-test timeout can advance.
+	 */
+	if (!gd->arch.timer_rate_hz)
+		gd->arch.timer_rate_hz = get_tbclk();
+	if (gd->arch.timer_rate_hz < 1000000) {
+		printf("ERROR: Invalid architectural timer rate: %lu Hz.\n",
+		       gd->arch.timer_rate_hz);
+		return CMD_RET_FAILURE;
+	}
 
 	start_time_us = get_time_us();
 	test_time_us = (u64)test_time_sec * 1000000;
@@ -1338,18 +1394,47 @@ static int do_stressapptest(cmd_tbl_t *cmdtp, int flag, int argc, char *const ar
 	/* Change rand seed. If not do this, rand() would be same after boot.*/
 	srand((unsigned int)(start_time_us & 0xffffffff));
 
-	return doing_stressapptest();
+	ret = doing_stressapptest();
+
+	sat_env_ulong("stressapptest_boot", &boot_mode);
+
+	/*
+	 * Return to boot.cmd, which stores the result in stressapptest_result and
+	 * appends it (with the error counters) to bootargs. After boot the result
+	 * is in the kernel command line, so it can be checked with:
+	 *	dmesg | grep stressapptest
+	 */
+	printf("StressAppTest done, result: %s.\n",
+	       ret == CMD_RET_SUCCESS ? "PASS" : "FAIL");
+
+	if (boot_mode == 1) {
+		printf("Press Ctrl+C to continue booting into the kernel.\n");
+		while (!ctrlc())
+			mdelay(100);
+
+		/* Do not let the Ctrl+C abort the remaining boot.cmd commands. */
+		clear_ctrlc();
+		printf("Ctrl+C received, returning to boot script.\n");
+	} else {
+		printf("Returning to boot script and continuing kernel boot.\n");
+	}
+
+	return ret;
 }
 
 U_BOOT_CMD(stressapptest,	5,	1,	do_stressapptest,
 	   "StressAppTest for Rockchip\n",
-	   "\narg1: test time in second, default value is 20s.\n"
-	   "arg2: test size in MB, default value is all available space.\n"
-	   "arg3: start addr for test.\n"
-	   "arg4: test page size in kB, default value is 1024kB(1MB).\n"
-	   "example:\n"
-	   "	stressapptest: test for 20s, test size is all available space, each page size is 1MB.\n"
-	   "	stressapptest 43200 64: test for 12h, test size is 64MB, each page size is 1MB (64 pages).\n"
-	   "	stressapptest 86400 1024 0x80000000: test for 24h, test size is 1024MB, start addr for test is 0x80000000, each page size is 1MB (1024 pages).\n"
-	   "	stressapptest 43200 16 0x40000000 512: test for 12h, test size is 16MB, start addr for test is 0x40000000, each page size is 512kB (32 pages).\n"
+	   "\narg1: total test time in second, default 20s (env stressapptest_time).\n"
+	   "arg2: intensity, how many times one picked page is read/written before\n"
+	   "      the next random page is picked (env stressapptest_intensity).\n"
+	   "arg3: test size in MB, default all available space (env stressapptest_size).\n"
+	   "arg4: start addr for test (env stressapptest_addr).\n"
+	   "arg5: test page size in kB, default 1024kB (env stressapptest_pagesize).\n"
+	   "The total run time is arg1 (intensity does not multiply it).\n"
+	   "env stressapptest_boot selects what happens after the test (default 0):\n"
+	   "    0: print PASS/FAIL and continue booting immediately.\n"
+	   "    1: print PASS/FAIL and wait for Ctrl+C before continuing boot.\n"
+	   "    stressapptest: 20s, intensity 1, all available space, 1MB page.\n"
+	   "    stressapptest 600 8: 600s, intensity 8, all available space.\n"
+	   "    stressapptest 600 8 64: 600s, intensity 8, 64MB region.\n"
 );
